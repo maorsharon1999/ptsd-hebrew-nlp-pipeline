@@ -1,0 +1,60 @@
+﻿{
+  "n_records": 1998,
+  "label_marginals": {
+    "sleep_disturbance": 459,
+    "hypervigilance": 416,
+    "avoidance": 297,
+    "anger_irritability": 249,
+    "intrusive_memories": 181,
+    "emotional_numbing": 159,
+    "guilt_shame": 145,
+    "functional_impairment": 120
+  },
+  "platform_distribution": {
+    "whatsapp": 551,
+    "tweet": 489,
+    "reddit": 483,
+    "diary": 475
+  },
+  "example_type_distribution": {
+    "positive_clear": 698,
+    "implicit": 500,
+    "hard_negative": 500,
+    "ambiguous": 300
+  },
+  "severity_distribution": {
+    "mild": 1057,
+    "medium": 585,
+    "strong": 356
+  },
+  "text_length_stats": {
+    "word_count": {
+      "count": 1998.0,
+      "mean": 16.8,
+      "std": 4.86,
+      "min": 7.0,
+      "25%": 13.0,
+      "50%": 17.0,
+      "75%": 20.0,
+      "max": 31.0
+    },
+    "char_count": {
+      "count": 1998.0,
+      "mean": 85.69,
+      "std": 24.14,
+      "min": 33.0,
+      "25%": 66.0,
+      "50%": 86.0,
+      "75%": 104.0,
+      "max": 152.0
+    }
+  },
+  "label_cardinality_distribution": {
+    "0": 621,
+    "1": 805,
+    "2": 495,
+    "3": 77
+  },
+  "mean_label_cardinality": 1.014,
+  "slang_coverage_rate": 0.6071
+}

@@ -1,0 +1,17 @@
+﻿{
+  "total_generated": 2000,
+  "total_accepted": 1998,
+  "total_rejected": 2,
+  "rejection_rate": 0.001,
+  "per_code_counts": {
+    "UNNATURAL_ROBOTIC": 2
+  },
+  "per_label_rejection_rate": {
+    "avoidance": 0.0005,
+    "emotional_numbing": 0.0005,
+    "sleep_disturbance": 0.0005
+  },
+  "per_platform_rejection_rate": {
+    "tweet": 0.001
+  }
+}

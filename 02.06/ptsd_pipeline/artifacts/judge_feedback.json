@@ -1,0 +1,7 @@
+﻿{
+  "rejection_rate": 0.001,
+  "dominant_code": "UNNATURAL_ROBOTIC",
+  "action": "none",
+  "recommended_temperature": 0.75,
+  "prompt_injection": null
+}

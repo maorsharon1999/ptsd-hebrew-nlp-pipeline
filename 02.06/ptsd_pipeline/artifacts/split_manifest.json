@@ -1,0 +1,62 @@
+﻿{
+  "seed": 1240,
+  "test_size": 0.25,
+  "n_total": 1998,
+  "n_train": 1499,
+  "n_test": 499,
+  "actual_test_ratio": 0.2497,
+  "js_divergence_train_test": 0.0019,
+  "per_label_ratios": {
+    "anger_irritability": {
+      "total": 249,
+      "train": 194,
+      "test": 55,
+      "train_share": 0.7791
+    },
+    "avoidance": {
+      "total": 297,
+      "train": 224,
+      "test": 73,
+      "train_share": 0.7542
+    },
+    "emotional_numbing": {
+      "total": 159,
+      "train": 126,
+      "test": 33,
+      "train_share": 0.7925
+    },
+    "functional_impairment": {
+      "total": 120,
+      "train": 98,
+      "test": 22,
+      "train_share": 0.8167
+    },
+    "guilt_shame": {
+      "total": 145,
+      "train": 113,
+      "test": 32,
+      "train_share": 0.7793
+    },
+    "hypervigilance": {
+      "total": 416,
+      "train": 310,
+      "test": 106,
+      "train_share": 0.7452
+    },
+    "intrusive_memories": {
+      "total": 181,
+      "train": 134,
+      "test": 47,
+      "train_share": 0.7403
+    },
+    "sleep_disturbance": {
+      "total": 459,
+      "train": 341,
+      "test": 118,
+      "train_share": 0.7429
+    }
+  },
+  "stratifier": "random_fallback",
+  "skmultilearn_version": "unknown",
+  "neg_class_used_for_stratification": "__NEG__"
+}
