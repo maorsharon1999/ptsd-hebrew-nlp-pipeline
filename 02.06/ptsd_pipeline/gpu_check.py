@@ -1,9 +1,9 @@
-from typing import Tuple
+from __future__ import annotations
 
 import torch
 
 
-def GPU_checker() -> Tuple[str, bool]:
+def GPU_checker() -> tuple[str, bool]:
     """
     Checks whether a CUDA-compatible GPU is available for PyTorch.
 
@@ -13,7 +13,7 @@ def GPU_checker() -> Tuple[str, bool]:
 
     :param: None
     :return: A tuple containing the device name and availability status.
-    :rtype: Tuple[str, bool]
+    :rtype: tuple[str, bool]
     """
     if torch.cuda.is_available():
         device_name = torch.cuda.get_device_name(0)

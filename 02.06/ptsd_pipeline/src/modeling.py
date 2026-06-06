@@ -1,33 +1,24 @@
 """
 modeling.py
 ===========
-STEP 5 — ML Training & Evaluation — Three-Model Comparison.
+STEP 5 — Neural Model Training & Evaluation.
 
-Three types of models are evaluated against the same held-out test set:
-
-  Baseline (minimal pre-training assumptions):
-    TF-IDF (uni+bigram) + OneVsRest(LogisticRegression) — a classical NLP
-    baseline that requires no pretrained weights.
-
-  Pretrained off-the-shelf:
-    MoritzLaurer/mDeBERTa-v3-base-mnli-xnli — multilingual zero-shot NLI
-    model used directly without any task-specific fine-tuning.
+Fine-tunes a multilingual SBERT-based transformer on the synthetic Hebrew training
+data for multi-label PTSD symptom classification.
 
   Fine-tuned:
     sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 (SBERT)
     fine-tuned end-to-end on the synthetic Hebrew training data.
 
-Ported from src/baseline_pipeline.py.
+TF-IDF + LR baseline has been moved to src/eda.py (run_tfidf_lr_baseline).
+Zero-shot mDeBERTa baseline has been removed.
 
 Pipeline stages
 ---------------
-1. load_data()               – Read train/test JSON from splitting.py
-2. preprocess()              – Binarise labels, carve validation split
-3. train_baseline()          – TF-IDF + OneVsRest(LogisticRegression)
-4. tune_thresholds()         – Per-label threshold tuning on validation set
-5. evaluate()                – Micro / Macro Precision, Recall, F1 report
-6. zero_shot_llm_baseline()  – Pretrained off-the-shelf zero-shot evaluation
-7. fine_tune_transformer()   – Fine-tuned SBERT on training data + evaluation
+1. load_data()                – Read train/test JSON from splitting.py
+2. preprocess()               – Binarise labels, carve validation split
+3. fine_tune_transformer()    – Fine-tuned SBERT on training data + evaluation
+4. run_modeling_pipeline()    – Orchestrator; saves eval_results.json
 """
 
 from __future__ import annotations
@@ -47,28 +38,20 @@ if str(_PROJECT_ROOT) not in sys.path:
 from gpu_check import get_device  # noqa: E402  (intentional late import)
 
 import numpy as np
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
+    accuracy_score,
     classification_report,
+    f1_score,
     precision_score,
     recall_score,
-    f1_score,
 )
 from sklearn.model_selection import train_test_split
-from sklearn.multiclass import OneVsRestClassifier
 from sklearn.preprocessing import MultiLabelBinarizer
-from sklearn.feature_extraction.text import TfidfVectorizer
 
 from src.config import (
     TRAIN_DATASET_PATH,
     TEST_DATASET_PATH,
     VAL_SIZE,
-    BATCH_SIZE,
-    TFIDF_CONFIG,
-    LR_CONFIG,
-    ZS_MODEL,
-    ZS_THRESHOLD,
-    ZS_BATCH_SIZE,
     FINETUNE_MODEL,
     FINETUNE_EPOCHS,
     FINETUNE_LR,
@@ -77,15 +60,11 @@ from src.config import (
     FINETUNE_THRESHOLD,
     RANDOM_SEED,
     EVAL_RESULTS_PATH,
+    ERROR_EXPORT_PATH,
+    ZS_MODEL,
+    ZS_THRESHOLD,
+    ZS_BATCH_SIZE,
 )
-
-# ---------------------------------------------------------------------------
-# Configuration — constants re-exported from config for backward compat
-# (allows importing TFIDF_CONFIG etc. directly from this module)
-# ---------------------------------------------------------------------------
-
-TEST_SIZE: float = 0.15  # kept for reference; not used in three-way split path
-
 
 # ---------------------------------------------------------------------------
 # Stage 1: Data Loading
@@ -190,330 +169,9 @@ def preprocess(
     return texts_train, texts_val, texts_test, y_train, y_val, y_test, mlb
 
 
-# ---------------------------------------------------------------------------
-# Stage 3: Baseline Training
-# ---------------------------------------------------------------------------
-
-def train_baseline(
-    texts_train: list[str],
-    y_train: np.ndarray,
-) -> tuple[TfidfVectorizer, OneVsRestClassifier]:
-    """
-    Build and fit the classical ML baseline:
-    TF-IDF (uni+bigram) → OneVsRestClassifier(LogisticRegression).
-
-    Parameters
-    ----------
-    texts_train : list[str]
-        Hebrew training texts.
-    y_train : np.ndarray
-        Binary label matrix for training samples.
-
-    Returns
-    -------
-    tuple
-        ``(vectorizer, classifier)`` — both already fitted.
-    """
-    vectorizer = TfidfVectorizer(**TFIDF_CONFIG)
-    X_train = vectorizer.fit_transform(texts_train)
-
-    classifier = OneVsRestClassifier(
-        LogisticRegression(**LR_CONFIG),
-        n_jobs=-1,
-    )
-    classifier.fit(X_train, y_train)
-
-    logger.info(
-        "Fitted TF-IDF (%d features) + OneVsRest(LogisticRegression).",
-        X_train.shape[1],
-    )
-    return vectorizer, classifier
-
 
 # ---------------------------------------------------------------------------
-# Stage 4a: Threshold Tuning (on validation set)
-# ---------------------------------------------------------------------------
-
-def tune_thresholds(
-    texts_val: list[str],
-    y_val: np.ndarray,
-    vectorizer: TfidfVectorizer,
-    classifier: OneVsRestClassifier,
-    thresholds: list[float] | None = None,
-) -> np.ndarray:
-    """
-    Find the per-label decision threshold that maximises F1 on the
-    **validation set**. The resulting thresholds are then passed to
-    :func:`evaluate` so the test set is never used for tuning.
-
-    Parameters
-    ----------
-    texts_val : list[str]
-        Hebrew validation texts.
-    y_val : np.ndarray
-        Ground-truth binary label matrix for the validation set.
-    vectorizer : TfidfVectorizer
-        Fitted vectoriser.
-    classifier : OneVsRestClassifier
-        Fitted classifier (must support ``predict_proba``).
-    thresholds : list[float] | None
-        Candidate threshold values to search over.
-        Defaults to ``[0.1, 0.2, ..., 0.9]``.
-
-    Returns
-    -------
-    np.ndarray
-        1-D array of shape ``(n_labels,)`` with the best threshold per label.
-    """
-    if thresholds is None:
-        thresholds = [round(t * 0.1, 1) for t in range(1, 10)]  # 0.1 … 0.9
-
-    X_val = vectorizer.transform(texts_val)
-    # predict_proba on OneVsRestClassifier returns (n_samples, n_labels)
-    proba = classifier.predict_proba(X_val)
-
-    n_labels = y_val.shape[1]
-    best_thresholds = np.full(n_labels, 0.5)  # sensible default
-
-    for label_idx in range(n_labels):
-        best_f1 = -1.0
-        for t in thresholds:
-            y_pred_col = (proba[:, label_idx] >= t).astype(int)
-            score = f1_score(y_val[:, label_idx], y_pred_col, zero_division=0)
-            if score > best_f1:
-                best_f1 = score
-                best_thresholds[label_idx] = t
-
-    logger.info(
-        "Best per-label thresholds: %s",
-        ", ".join(f"{t:.1f}" for t in best_thresholds),
-    )
-    return best_thresholds
-
-
-# ---------------------------------------------------------------------------
-# Stage 4b: Evaluation (on test set)
-# ---------------------------------------------------------------------------
-
-def evaluate(
-    texts_test: list[str],
-    y_test: np.ndarray,
-    vectorizer: TfidfVectorizer,
-    classifier: OneVsRestClassifier,
-    mlb: MultiLabelBinarizer,
-    thresholds: np.ndarray | None = None,
-    model_name: str = "TF-IDF + LR Baseline",
-) -> dict[str, float]:
-    """
-    Evaluate the fitted model on the test set and print a summary table.
-
-    Predictions are made by applying per-label *thresholds* (tuned on the
-    validation set) to the classifier's probability outputs. If no thresholds
-    are supplied, the default 0.5 cut-off is used for every label.
-
-    Metrics reported
-    ----------------
-    * Micro / Macro Precision
-    * Micro / Macro Recall
-    * Micro / Macro F1-Score
-    * Per-label breakdown via ``classification_report``
-
-    Parameters
-    ----------
-    texts_test : list[str]
-        Hebrew test texts.
-    y_test : np.ndarray
-        Ground-truth binary label matrix.
-    vectorizer : TfidfVectorizer
-        Fitted vectoriser.
-    classifier : OneVsRestClassifier
-        Fitted classifier.
-    mlb : MultiLabelBinarizer
-        Fitted binariser (provides human-readable label names).
-    thresholds : np.ndarray | None
-        Per-label thresholds from :func:`tune_thresholds`. Falls back to
-        0.5 for every label when ``None``.
-    model_name : str
-        Display name used in the printed table header.
-
-    Returns
-    -------
-    dict[str, float]
-        Flat dictionary of all computed metric values.
-    """
-    X_test = vectorizer.transform(texts_test)
-    proba = classifier.predict_proba(X_test)
-
-    if thresholds is None:
-        thresholds = np.full(y_test.shape[1], 0.5)
-
-    # Apply per-label thresholds instead of the hard 0.5 default
-    y_pred = (proba >= thresholds).astype(int)
-
-    def _score(fn, average):
-        return fn(y_test, y_pred, average=average, zero_division=0)
-
-    metrics = {
-        "precision_micro":  _score(precision_score, "micro"),
-        "precision_macro":  _score(precision_score, "macro"),
-        "recall_micro":     _score(recall_score,    "micro"),
-        "recall_macro":     _score(recall_score,    "macro"),
-        "f1_micro":         _score(f1_score,        "micro"),
-        "f1_macro":         _score(f1_score,        "macro"),
-    }
-
-    sep = "=" * 62
-    logger.info(sep)
-    logger.info("  EVALUATION RESULTS — %s", model_name)
-    logger.info(sep)
-    logger.info("  %-28s%10s%10s", "Metric", "Micro", "Macro")
-    logger.info("  %s", "-" * 48)
-    for base in ("precision", "recall", "f1"):
-        lbl = base.capitalize()
-        micro = metrics[f"{base}_micro"]
-        macro = metrics[f"{base}_macro"]
-        logger.info("  %-28s%10.4f%10.4f", lbl, micro, macro)
-    logger.info(sep)
-
-    logger.info("  Per-label Classification Report:")
-    report = classification_report(
-        y_test, y_pred,
-        target_names=mlb.classes_,
-        zero_division=0,
-    )
-    for line in report.splitlines():
-        logger.info("  %s", line)
-
-    return metrics
-
-
-# ---------------------------------------------------------------------------
-# Placeholder: Zero-shot LLM Baseline
-# ---------------------------------------------------------------------------
-
-def zero_shot_llm_baseline(
-    texts_test: list[str],
-    y_test: np.ndarray,
-    mlb: MultiLabelBinarizer,
-    model_id: str = ZS_MODEL,
-    threshold: float = ZS_THRESHOLD,
-    batch_size: int = ZS_BATCH_SIZE,
-    device=None,           # torch.device — injected by main(); None → CPU
-) -> dict[str, float]:
-    """
-    Zero-shot multi-label classification using a multilingual NLI model.
-
-    Uses HuggingFace ``zero-shot-classification`` pipeline with
-    ``MoritzLaurer/mDeBERTa-v3-base-mnli-xnli`` — a multilingual DeBERTa
-    model fine-tuned on MNLI + XNLI that supports Hebrew out of the box.
-
-    Each text is scored against every candidate label via textual entailment.
-    Scores >= *threshold* are predicted as present (multi_label=True).
-
-    The result is stored in ``y_pred_zeroshot`` and evaluated with the same
-    Micro/Macro metrics used for the TF-IDF baseline.
-
-    Install dependency if missing::
-
-        pip install transformers torch
-
-    Returns
-    -------
-    dict[str, float]
-        Same metric keys as :func:`evaluate`, or empty dict on failure.
-    """
-    try:
-        from transformers import pipeline as hf_pipeline
-    except ImportError:
-        logger.warning(
-            "'transformers' not installed. Run: pip install transformers torch"
-        )
-        return {}
-
-    labels: list[str] = list(mlb.classes_)
-    logger.info("Loading '%s' (first run downloads ~550 MB) …", model_id)
-
-    try:
-        # Map torch.device → HuggingFace device index (-1 = CPU, 0 = first GPU)
-        _hf_device = 0 if (device is not None and device.type == "cuda") else -1
-        import warnings
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            zs_pipe = hf_pipeline(
-                "zero-shot-classification",
-                model=model_id,
-                device=_hf_device,
-            )
-    except Exception as exc:
-        logger.error("Failed to load model: %s", exc)
-        return {}
-
-    logger.info("Running inference on %d samples …", len(texts_test))
-
-    # ---- Inference loop ----
-    # y_pred_zeroshot shape: (n_test_samples, n_labels) — same as y_test
-    y_pred_zeroshot = np.zeros((len(texts_test), len(labels)), dtype=int)
-
-    import warnings
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        for i in range(0, len(texts_test), batch_size):
-            batch = texts_test[i : i + batch_size]
-            results = zs_pipe(batch, candidate_labels=labels, multi_label=True)
-            # pipeline returns a dict when batch size is 1, list otherwise
-            if isinstance(results, dict):
-                results = [results]
-            for j, result in enumerate(results):
-                # Map label → score, then threshold
-                score_map: dict[str, float] = dict(zip(result["labels"], result["scores"]))
-                for k, label in enumerate(labels):
-                    if score_map.get(label, 0.0) >= threshold:
-                        y_pred_zeroshot[i + j, k] = 1
-            done = min(i + batch_size, len(texts_test))
-            logger.info("  [%4d/%d] samples processed", done, len(texts_test))
-
-    # ---- Evaluation (identical structure to evaluate()) ----
-    def _score(fn, average):
-        return fn(y_test, y_pred_zeroshot, average=average, zero_division=0)
-
-    metrics = {
-        "precision_micro": _score(precision_score, "micro"),
-        "precision_macro": _score(precision_score, "macro"),
-        "recall_micro":    _score(recall_score,    "micro"),
-        "recall_macro":    _score(recall_score,    "macro"),
-        "f1_micro":        _score(f1_score,        "micro"),
-        "f1_macro":        _score(f1_score,        "macro"),
-    }
-
-    model_name = f"Zero-Shot ({model_id.split('/')[-1]})"
-    sep = "=" * 62
-    logger.info(sep)
-    logger.info("  EVALUATION RESULTS — %s", model_name)
-    logger.info(sep)
-    logger.info("  %-28s%10s%10s", "Metric", "Micro", "Macro")
-    logger.info("  %s", "-" * 48)
-    for base in ("precision", "recall", "f1"):
-        lbl = base.capitalize()
-        logger.info(
-            "  %-28s%10.4f%10.4f",
-            lbl, metrics[f"{base}_micro"], metrics[f"{base}_macro"],
-        )
-    logger.info(sep)
-
-    logger.info("  Per-label Classification Report:")
-    report = classification_report(
-        y_test, y_pred_zeroshot,
-        target_names=mlb.classes_,
-        zero_division=0,
-    )
-    for line in report.splitlines():
-        logger.info("  %s", line)
-
-    return metrics
-
-
-# ---------------------------------------------------------------------------
-# Model 3: Fine-tuned Transformer (Multilingual SBERT)
+# Fine-tuned Transformer (Multilingual SBERT)
 # ---------------------------------------------------------------------------
 
 def fine_tune_transformer(
@@ -529,7 +187,7 @@ def fine_tune_transformer(
     max_length: int = FINETUNE_MAX_LEN,
     threshold: float = FINETUNE_THRESHOLD,
     device=None,
-) -> dict[str, float]:
+) -> tuple[dict[str, Any], np.ndarray]:
     """
     Fine-tune a multilingual SBERT-based transformer on the synthetic training
     data for multi-label PTSD symptom classification.
@@ -553,9 +211,13 @@ def fine_tune_transformer(
 
     Returns
     -------
-    dict[str, float]
-        Same metric keys as :func:`evaluate`, or ``{}`` on import failure.
+    tuple[dict[str, Any], np.ndarray]
+        ``(metrics, y_pred)`` where ``metrics`` holds the evaluation scores and
+        ``y_pred`` is the binary prediction matrix on the test set. On import or
+        model-load failure, returns ``({}, empty array)`` so callers can still
+        unpack the result safely.
     """
+    _empty = np.empty((0, 0), dtype=int)
     try:
         import torch
         import torch.nn as nn
@@ -567,7 +229,7 @@ def fine_tune_transformer(
             "'transformers' or 'torch' not installed — skipping fine-tuning. "
             "Run: pip install transformers torch"
         )
-        return {}
+        return {}, _empty
 
     n_labels = y_train.shape[1]
     _device = device if device is not None else torch.device("cpu")
@@ -578,7 +240,7 @@ def fine_tune_transformer(
         tokenizer = AutoTokenizer.from_pretrained(model_id)
     except Exception as exc:
         logger.error("Fine-tune: failed to load tokenizer — %s", exc)
-        return {}
+        return {}, _empty
 
     def _tokenise(texts: list[str]) -> dict:
         return tokenizer(
@@ -625,7 +287,7 @@ def fine_tune_transformer(
             )
     except Exception as exc:
         logger.error("Fine-tune: failed to load model — %s", exc)
-        return {}
+        return {}, _empty
 
     model = model.to(_device)
     criterion = nn.BCEWithLogitsLoss()
@@ -686,13 +348,28 @@ def fine_tune_transformer(
     def _score(fn, average):
         return fn(y_test, y_pred, average=average, zero_division=0)
 
-    metrics = {
+    label_names = list(mlb.classes_)
+    metrics: dict = {
+        "accuracy":        float(accuracy_score(y_test, y_pred)),
         "precision_micro": _score(precision_score, "micro"),
         "precision_macro": _score(precision_score, "macro"),
         "recall_micro":    _score(recall_score,    "micro"),
         "recall_macro":    _score(recall_score,    "macro"),
         "f1_micro":        _score(f1_score,        "micro"),
         "f1_macro":        _score(f1_score,        "macro"),
+        # Per-label breakdown — used by eda.py chart 11
+        "per_label_f1": {
+            label_names[i]: float(f1_score(y_test[:, i], y_pred[:, i], zero_division=0))
+            for i in range(len(label_names))
+        },
+        "per_label_precision": {
+            label_names[i]: float(precision_score(y_test[:, i], y_pred[:, i], zero_division=0))
+            for i in range(len(label_names))
+        },
+        "per_label_recall": {
+            label_names[i]: float(recall_score(y_test[:, i], y_pred[:, i], zero_division=0))
+            for i in range(len(label_names))
+        },
     }
 
     model_name = f"Fine-tuned ({model_id.split('/')[-1]})"
@@ -714,26 +391,176 @@ def fine_tune_transformer(
     for line in report.splitlines():
         logger.info("  %s", line)
 
+    return metrics, y_pred
+
+
+# ---------------------------------------------------------------------------
+# Zero-Shot Baseline (mDeBERTa via HuggingFace zero-shot-classification)
+# ---------------------------------------------------------------------------
+
+# Human-readable label names for the zero-shot candidate labels
+_ZS_LABEL_NAMES: dict[str, str] = {
+    "sleep_disturbance":    "sleep problems or nightmares",
+    "hypervigilance":       "hypervigilance or anxiety",
+    "avoidance":            "avoidance of people or places",
+    "intrusive_memories":   "intrusive memories or flashbacks",
+    "anger_irritability":   "anger or irritability",
+    "emotional_numbing":    "emotional numbness or detachment",
+    "guilt_shame":          "guilt or shame",
+    "functional_impairment": "difficulty functioning in daily life",
+}
+
+
+def zero_shot_baseline(
+    texts_test: list[str],
+    y_test: np.ndarray,
+    mlb: MultiLabelBinarizer,
+    model_id: str = ZS_MODEL,
+    threshold: float = ZS_THRESHOLD,
+    batch_size: int = ZS_BATCH_SIZE,
+) -> dict:
+    """
+    Zero-shot multi-label classification using mDeBERTa-v3 textual entailment.
+
+    For each text the pipeline scores all 8 candidate labels; predictions are
+    positive when the entailment score >= threshold.
+
+    Returns metric dict (accuracy, f1_micro, f1_macro, per_label_f1, …).
+    Returns {} on import failure so the pipeline can continue non-fatally.
+    """
+    try:
+        from transformers import pipeline as hf_pipeline
+    except ImportError:
+        logger.warning("'transformers' not installed — skipping zero-shot baseline.")
+        return {}
+
+    label_names = list(mlb.classes_)
+    candidate_labels = [_ZS_LABEL_NAMES.get(l, l) for l in label_names]
+
+    logger.info(
+        "Zero-shot: loading '%s' for %d test samples (batch=%d) …",
+        model_id, len(texts_test), batch_size,
+    )
+    try:
+        zs = hf_pipeline(
+            "zero-shot-classification",
+            model=model_id,
+            multi_label=True,
+            batch_size=batch_size,
+            device=-1,  # CPU
+        )
+    except Exception as exc:
+        logger.error("Zero-shot: failed to load model — %s", exc)
+        return {}
+
+    y_pred = np.zeros((len(texts_test), len(label_names)), dtype=int)
+    for i in range(0, len(texts_test), batch_size):
+        batch = texts_test[i : i + batch_size]
+        try:
+            results = zs(batch, candidate_labels=candidate_labels)
+            if isinstance(results, dict):
+                results = [results]
+            for j, res in enumerate(results):
+                scores = dict(zip(res["labels"], res["scores"]))
+                for k, cl in enumerate(candidate_labels):
+                    if scores.get(cl, 0.0) >= threshold:
+                        y_pred[i + j, k] = 1
+        except Exception as exc:
+            logger.warning("Zero-shot batch %d failed: %s", i // batch_size, exc)
+
+    metrics: dict = {
+        "accuracy":        float(accuracy_score(y_test, y_pred)),
+        "f1_micro":        float(f1_score(y_test, y_pred, average="micro",  zero_division=0)),
+        "f1_macro":        float(f1_score(y_test, y_pred, average="macro",  zero_division=0)),
+        "precision_micro": float(precision_score(y_test, y_pred, average="micro", zero_division=0)),
+        "recall_micro":    float(recall_score(y_test, y_pred, average="micro",    zero_division=0)),
+        "per_label_f1": {
+            label_names[i]: float(f1_score(y_test[:, i], y_pred[:, i], zero_division=0))
+            for i in range(len(label_names))
+        },
+    }
+
+    logger.info(
+        "Zero-shot results — Accuracy: %.4f | F1-Micro: %.4f | F1-Macro: %.4f",
+        metrics["accuracy"], metrics["f1_micro"], metrics["f1_macro"],
+    )
     return metrics
+
+
+# ---------------------------------------------------------------------------
+# Error Export (False Positives / False Negatives → Excel)
+# ---------------------------------------------------------------------------
+
+
+def export_errors(
+    texts_test: list[str],
+    y_test: np.ndarray,
+    y_pred: np.ndarray,
+    mlb: MultiLabelBinarizer,
+    output_path: Path = ERROR_EXPORT_PATH,
+) -> None:
+    """
+    Export misclassified test samples to Excel for manual error analysis.
+
+    Columns: text | true_labels | pred_labels | false_positives | false_negatives | error_type
+    Only rows with at least one FP or FN are written.
+    """
+    try:
+        import pandas as pd
+    except ImportError:
+        logger.warning("'pandas' not installed — skipping error export.")
+        return
+
+    label_names = list(mlb.classes_)
+    rows = []
+    for text, true_row, pred_row in zip(texts_test, y_test, y_pred):
+        true_set = {l for l, v in zip(label_names, true_row) if v}
+        pred_set = {l for l, v in zip(label_names, pred_row) if v}
+        fp = sorted(pred_set - true_set)
+        fn = sorted(true_set - pred_set)
+        if not fp and not fn:
+            continue
+        rows.append({
+            "text":            text,
+            "true_labels":     ", ".join(sorted(true_set)),
+            "pred_labels":     ", ".join(sorted(pred_set)),
+            "false_positives": ", ".join(fp),
+            "false_negatives": ", ".join(fn),
+            "error_type":      "FP+FN" if fp and fn else ("FP" if fp else "FN"),
+        })
+
+    df = pd.DataFrame(rows, columns=[
+        "text", "true_labels", "pred_labels", "false_positives", "false_negatives", "error_type",
+    ])
+
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="errors")
+        ws = writer.sheets["errors"]
+        ws.freeze_panes = "A2"
+        for col_idx, width in enumerate([80, 30, 30, 30, 30, 10], start=1):
+            ws.column_dimensions[ws.cell(1, col_idx).column_letter].width = width
+
+    logger.info(
+        "Error export: %d / %d test samples misclassified → %s",
+        len(df), len(texts_test), output_path,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Callable stage function for the pipeline orchestrator
 # ---------------------------------------------------------------------------
 
-def run_baseline(device=None) -> None:
+def run_modeling_pipeline(device=None) -> None:
     """
-    Full modeling pass: load split data, preprocess, train, tune, evaluate.
+    Full modeling pass: zero-shot baseline + fine-tuned SBERT.
 
-    Runs three models and produces a side-by-side comparison:
-      1. Baseline      — TF-IDF + OneVsRest(LogisticRegression)
-      2. Off-the-shelf — mDeBERTa-v3 zero-shot NLI (no training required)
-      3. Fine-tuned    — Multilingual SBERT fine-tuned on the training data
+    Stage 4 (zero-shot) and Stage 5 (fine-tuning) are both executed here.
+    TF-IDF + LR baseline is handled by src/eda.py (run_tfidf_lr_baseline).
 
     Parameters
     ----------
     device : torch.device | None
-        GPU/CPU device forwarded to transformer-based models. Resolved by
+        GPU/CPU device forwarded to the fine-tuned transformer. Resolved by
         the pipeline orchestrator before calling this function.
     """
     train_data, test_data = load_data()
@@ -742,85 +569,62 @@ def run_baseline(device=None) -> None:
         train_data, test_data
     )
 
-    # --- Model 1: Baseline (TF-IDF + Logistic Regression) ----------------
-    logger.info("\u2501" * 62)
-    logger.info("  MODEL 1 / 3 \u2014 Baseline: TF-IDF + Logistic Regression")
-    logger.info("\u2501" * 62)
-    vectorizer, classifier = train_baseline(texts_train, y_train)
-    train_metrics = evaluate(texts_train, y_train, vectorizer, classifier, mlb,
-                             model_name="TF-IDF + LR \u2014 Train set")
-    val_metrics   = evaluate(texts_val,   y_val,   vectorizer, classifier, mlb,
-                             model_name="TF-IDF + LR \u2014 Validation set")
-    thresholds    = tune_thresholds(texts_val, y_val, vectorizer, classifier)
-    tfidf_metrics = evaluate(
-        texts_test, y_test, vectorizer, classifier, mlb, thresholds,
-        model_name="TF-IDF + LR \u2014 Test set",
-    )
+    # ---- Zero-shot baseline (Stage 4) ----------------------------------------
+    logger.info("=" * 62)
+    logger.info("  Zero-Shot: mDeBERTa-v3 (multilingual NLI)")
+    logger.info("=" * 62)
+    zeroshot_metrics = zero_shot_baseline(texts_test, y_test, mlb)
 
-    # --- Model 2: Pretrained off-the-shelf (Zero-Shot mDeBERTa) ----------
-    logger.info("\u2501" * 62)
-    logger.info("  MODEL 2 / 3 \u2014 Pretrained Off-the-Shelf: mDeBERTa-v3 Zero-Shot")
-    logger.info("\u2501" * 62)
-    zeroshot_metrics = zero_shot_llm_baseline(texts_test, y_test, mlb, device=device)
-
-    # --- Model 3: Fine-tuned transformer (SBERT) -------------------------
-    logger.info("\u2501" * 62)
-    logger.info("  MODEL 3 / 3 \u2014 Fine-tuned: Multilingual SBERT")
-    logger.info("\u2501" * 62)
-    finetuned_metrics = fine_tune_transformer(
+    # ---- Fine-tuned SBERT (Stage 5) ------------------------------------------
+    logger.info("=" * 62)
+    logger.info("  Fine-tuned: Multilingual SBERT")
+    logger.info("=" * 62)
+    finetuned_metrics, y_pred = fine_tune_transformer(
         texts_train, y_train, texts_test, y_test, mlb, device=device
     )
 
-    # --- 3-way comparison summary ----------------------------------------
-    sep = "=" * 74
+    sep = "=" * 62
     logger.info(sep)
-    logger.info("  FINAL 3-MODEL COMPARISON")
-    logger.info("  Baseline  |  Pretrained Off-the-Shelf  |  Fine-tuned")
+    logger.info("  EVALUATION RESULTS -- Fine-tuned SBERT")
     logger.info(sep)
-    logger.info(
-        "  %-18s %6s  %10s  %12s  %12s",
-        "Metric", "", "Baseline", "Zero-Shot", "Fine-tuned",
-    )
-    logger.info("  %s", "-" * 64)
-    for label, micro_key, macro_key in [
-        ("Precision", "precision_micro", "precision_macro"),
-        ("Recall",    "recall_micro",    "recall_macro"),
-        ("F1-Score",  "f1_micro",        "f1_macro"),
-    ]:
+    logger.info("  %-28s%10s%10s", "Metric", "Micro", "Macro")
+    logger.info("  %s", "-" * 48)
+    logger.info("  %-28s%10.4f", "Accuracy", finetuned_metrics.get("accuracy", float("nan")))
+    for base in ("precision", "recall", "f1"):
         logger.info(
-            "  %-18s %6s  %10.4f  %12.4f  %12.4f",
-            label, "Micro",
-            tfidf_metrics.get(micro_key, float("nan")),
-            zeroshot_metrics.get(micro_key, float("nan")),
-            finetuned_metrics.get(micro_key, float("nan")),
+            "  %-28s%10.4f%10.4f",
+            base.capitalize(),
+            finetuned_metrics.get(f"{base}_micro", float("nan")),
+            finetuned_metrics.get(f"{base}_macro", float("nan")),
         )
-        logger.info(
-            "  %-18s %6s  %10.4f  %12.4f  %12.4f",
-            "", "Macro",
-            tfidf_metrics.get(macro_key, float("nan")),
-            zeroshot_metrics.get(macro_key, float("nan")),
-            finetuned_metrics.get(macro_key, float("nan")),
-        )
-        logger.info("  %s", "-" * 64)
     logger.info(sep)
 
-    # --- Save all results -------------------------------------------------
-    eval_output = {
-        "tfidf_train":    train_metrics,
-        "tfidf_val":      val_metrics,
-        "tfidf_test":     tfidf_metrics,
-        "zeroshot_test":  zeroshot_metrics,
-        "finetuned_test": finetuned_metrics,
-    }
+    eval_output: dict = {"finetuned_test": finetuned_metrics}
+    if zeroshot_metrics:
+        eval_output["zeroshot_test"] = zeroshot_metrics
     with EVAL_RESULTS_PATH.open("w", encoding="utf-8") as fh:
         json.dump(eval_output, fh, indent=2, ensure_ascii=False)
-    logger.info("Evaluation results saved to '%s'.", EVAL_RESULTS_PATH)
+    logger.info("Evaluation results saved to %s", EVAL_RESULTS_PATH)
+
+    # ---- Error export (Stage 6) ----------------------------------------------
+    try:
+        export_errors(texts_test, y_test, y_pred, mlb)
+    except Exception as exc:
+        logger.warning("Error export failed (non-fatal): %s", exc)
+
+    # ---- Regenerate comparison charts ----------------------------------------
+    try:
+        from src.eda import plot_model_comparison, plot_perlabel_finetuned
+        plot_model_comparison()
+        plot_perlabel_finetuned()
+    except Exception as exc:
+        logger.warning("EDA chart generation after modeling failed (non-fatal): %s", exc)
 
 
 def main() -> None:
-    """Standalone entry point — resolves device then runs the full baseline."""
+    """Standalone entry point -- resolves device then runs the full modeling pipeline."""
     device = get_device()
-    run_baseline(device=device)
+    run_modeling_pipeline(device=device)
 
 
 if __name__ == "__main__":

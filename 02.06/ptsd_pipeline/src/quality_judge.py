@@ -36,13 +36,11 @@ logger = logging.getLogger(__name__)
 
 SEED = 1240
 
-# Closed failure-code taxonomy (plan §1.3)
+# Closed failure-code taxonomy — realism-only evaluation (CLINICAL_LEAK and LABEL_MISMATCH removed)
 FAILURE_CODES = frozenset(
     [
         "UNNATURAL_ROBOTIC",
         "TRANSLATIONESE",
-        "CLINICAL_LEAK",
-        "LABEL_MISMATCH",
         "SLANG_MISUSE",
         "GRAMMAR_ERROR",
     ]
@@ -53,10 +51,11 @@ _REJECTION_RATE_HIGH = 0.35
 _TEMP_MIN = 0.1
 _TEMP_MAX = 1.0
 
-# System role for the judge — sets evaluation persona before any Hebrew text is seen
+# System role for the judge — realism-only evaluation persona
 _JUDGE_SYSTEM = (
-    "You are a clinical-linguistics auditor. "
-    "You evaluate synthetic Hebrew text for quality issues. "
+    "You are a native Israeli Hebrew speaker evaluating text authenticity. "
+    "Your SOLE task: decide if this text sounds like something a real person wrote in Hebrew. "
+    "You are NOT evaluating clinical content, PTSD indicators, or label accuracy. "
     "You ALWAYS respond in English. "
     "You ALWAYS output ONLY a valid JSON object — no prose, no markdown, no explanation outside the JSON."
 )
@@ -65,21 +64,19 @@ _JUDGE_SYSTEM = (
 # Avoids CoT steps which cause llama3 to write prose and exhaust the token budget
 # before it reaches the JSON output. Forces JSON-only output.
 _JUDGE_PROMPT_OLLAMA = """\
-You are a quality judge for a Hebrew NLP dataset. Analyze the text below and output ONLY a JSON object. No other text, no markdown, no explanation outside the JSON.
+You are a native Israeli Hebrew speaker evaluating text authenticity. Your SOLE task: decide if this text sounds like something a real person wrote in Hebrew. You are NOT evaluating clinical content or labels.
 
 TEXT: {text}
 PLATFORM: {platform}
-LABELS: {labels}
 
 REJECT EXAMPLES (for calibration):
 - "--- גם מאז, הסבירות אותי לחלוטה." → REJECT (artifact prefix "---", invented word "לחלוטה")
 - "אני מתעורר בשעה הלATE כל יום." → REJECT (Hebrew-Latin fused token "הלATE")
 
-Check ONLY these issues (add the code if the issue is present):
+Check ONLY these realism issues (add the code if present):
 - UNNATURAL_ROBOTIC: text starts with "---" or "--", OR contains Hebrew letters fused with Latin letters (e.g. "הלATE"), OR sounds like a robotic template fill-in with no personal voice
 - TRANSLATIONESE: unnatural phrasing that no Hebrew native speaker would say; literal English calques
-- CLINICAL_LEAK: contains PTSD, טראומה, פוסט-טראומה, הפרעת דחק, אבחנה, פסיכיאטר, פסיכולוג
-- LABEL_MISMATCH: text has no behavioral/emotional evidence supporting the labels listed above (ignore if labels list is empty)
+- SLANG_MISUSE: slang or military terms used incorrectly (wrong register, wrong context)
 - GRAMMAR_ERROR: invented Hebrew words that do not exist, or clearly broken verb conjugations
 
 If no issues: failure_codes = [], verdict = "ACCEPT"
@@ -89,10 +86,13 @@ Output exactly this JSON and nothing else:
 {{"reasoning": "one sentence in English", "failure_codes": [], "verdict": "ACCEPT"}}
 """
 
-# User turn for the G-Eval judge — CoT steps inside the user message
+# User turn for the G-Eval judge — realism-only CoT evaluation
 _JUDGE_PROMPT_TEMPLATE = """\
-You are evaluating a synthetic Hebrew utterance for NLP dataset quality.
-Study the two calibration examples below, then evaluate the candidate using the numbered steps.
+You are a native Israeli Hebrew speaker evaluating text authenticity for an NLP dataset.
+Your SOLE task: decide if this text sounds like something a real person wrote in Hebrew.
+You are NOT evaluating clinical content, PTSD indicators, or label accuracy.
+
+Study the two calibration examples below, then evaluate the candidate.
 
 === CALIBRATION: REJECT EXAMPLE A ===
 text: "--- גם מאז, הסבירות אותי לחלוטה. מתעצבב ומתפוצץ."
@@ -109,7 +109,6 @@ reason: Contains a Hebrew-Latin fused token ("הלATE") — no native speaker wr
 === CANDIDATE ===
 text: {text}
 platform: {platform}
-labels: {labels}
 slang_used: {slang_used}
 severity: {severity}
 =================
@@ -118,18 +117,14 @@ Follow ALL steps in order, then output ONLY the JSON object shown at the end.
 
 STEP 1 - RESTATE: Quote the text verbatim in one line.
 
-STEP 2 - REGISTER CHECK: Does the tone / length / style match platform={platform}? Note any mismatch.
+STEP 2 - REGISTER CHECK: Does the tone / length / style match platform={platform}?
+  Note any mismatch in formality or length.
 
-STEP 3 - CLINICAL LEAK CHECK: Does the text contain any of these diagnostic terms?
-  PTSD, trauma, post-trauma, disorder, diagnosis, psychiatrist, psychologist,
-  or their Hebrew equivalents (טראומה, פוסט-טראומה, הפרעת דחק, אבחנה, פסיכיאטר).
-  If yes -> add code CLINICAL_LEAK.
-
-STEP 4 - TRANSLATIONESE CHECK: Are there literal English calques or unidiomatic phrasing
+STEP 3 - TRANSLATIONESE CHECK: Are there literal English calques or unidiomatic phrasing
   that no native Hebrew speaker would naturally say (stiff word order, non-native preposition
   use, over-literal construction)? If yes -> add code TRANSLATIONESE.
 
-STEP 5 - ROBOTIC / ARTIFACT CHECK: Add code UNNATURAL_ROBOTIC if ANY ONE of these is true:
+STEP 4 - ROBOTIC / ARTIFACT CHECK: Add code UNNATURAL_ROBOTIC if ANY ONE of these is true:
   (a) The text starts with "---", "--", or any punctuation-only prefix artifact.
   (b) The text contains a Hebrew-Latin hybrid token (Hebrew letters fused with Latin letters,
       e.g. "הלATE", "בOK", "כיfun").
@@ -137,21 +132,16 @@ STEP 5 - ROBOTIC / ARTIFACT CHECK: Add code UNNATURAL_ROBOTIC if ANY ONE of thes
   (d) Every sentence begins with the exact same opener (e.g. all sentences start "מאז ש...").
   (e) The text sounds like a direct template fill-in with no personal voice or variation.
 
-STEP 6 - LABEL CHECK: For each label in {labels}, does the text contain at least one
-  behavioral/emotional/cognitive/somatic cue supporting it?
-  If any label has NO textual evidence -> add code LABEL_MISMATCH.
-  (Empty labels list is valid for hard-negatives, do not flag it.)
-
-STEP 7 - SLANG CHECK: For each token in slang_used={slang_used}, is it used naturally
+STEP 5 - SLANG CHECK: For each token in slang_used={slang_used}, is it used naturally
   as an Israeli soldier or veteran would use it? If not -> add code SLANG_MISUSE.
 
-STEP 8 - GRAMMAR CHECK: Does the Hebrew contain clear morphological errors a fluent native
+STEP 6 - GRAMMAR CHECK: Does the Hebrew contain clear morphological errors a fluent native
   speaker would never write? This includes: invented words that do not exist in Hebrew,
   wrong gender agreement on adjectives or verbs, broken verb conjugations, garbled compound
   forms. Note: informal spelling, contractions, and deliberate typos are NOT errors.
   If genuine morphological errors are present -> add code GRAMMAR_ERROR.
 
-STEP 9 - VERDICT: If failure_codes is empty -> "ACCEPT". Otherwise -> "REJECT".
+STEP 7 - VERDICT: If failure_codes is empty -> "ACCEPT". Otherwise -> "REJECT".
 
 OUTPUT (JSON only — no text before or after the braces):
 {{"reasoning": "<one paragraph in English summarizing your reasoning>", "failure_codes": [], "verdict": "ACCEPT"}}
@@ -255,10 +245,6 @@ def _save_cache(cache: dict[str, dict], cache_path: Path) -> None:
 # Deterministic pre-filter (no LLM required)
 # ---------------------------------------------------------------------------
 
-_CLINICAL_TERMS_PREFILTER: list[str] = [
-    "PTSD", "טראומה", "פוסט-טראומה", "הפרעת דחק", "אבחנה", "פסיכיאטר", "פסיכולוג",
-    "post-trauma", "disorder", "diagnosis", "psychiatric", "פוסט טראומה", "הפרעה",
-]
 
 _MIXED_SCRIPT_RE: re.Pattern = re.compile(
     r"[\u0590-\u05FF][A-Za-z]|[A-Za-z][\u0590-\u05FF]"
@@ -284,11 +270,7 @@ def rule_based_prefilter(record: dict) -> tuple[bool, list[str]]:
         if "UNNATURAL_ROBOTIC" not in codes:
             codes.append("UNNATURAL_ROBOTIC")
 
-    # 3. Clinical term leak
-    if any(term in text for term in _CLINICAL_TERMS_PREFILTER):
-        codes.append("CLINICAL_LEAK")
-
-    # 4. Too short for non-mild severity
+    # 3. Too short for non-mild severity
     word_count = len(text.split())
     severity = record.get("severity", "")
     if word_count < 8 and severity not in ("mild", ""):
@@ -388,6 +370,12 @@ class OpenAIJudgeClient:
             raise RuntimeError("OPENAI_API_KEY is not set for judge stage.")
 
     def generate(self, user_prompt: str) -> str:
+        """
+        Send the prompt to the OpenAI chat-completions API and return the raw text.
+
+        Retries up to 3 times with linear backoff; on exhaustion returns a
+        REJECT-verdict JSON stub so the pipeline fails safe rather than crashing.
+        """
         import json as _json
         import urllib.request as _urllib
         import time as _time
@@ -445,6 +433,7 @@ class OllamaJudgeClient:
         self._timeout = timeout
 
     def generate(self, prompt: str) -> str:
+        """Send the prompt to the local Ollama generate endpoint and return the raw text."""
         import json as _json
         import urllib.request as _urllib
         import time as _time
@@ -496,13 +485,11 @@ def judge_record(
         prompt = _JUDGE_PROMPT_OLLAMA.format(
             text=text,
             platform=record.get("platform", ""),
-            labels=record.get("labels", []),
         )
     else:
         prompt = _JUDGE_PROMPT_TEMPLATE.format(
             text=text,
             platform=record.get("platform", ""),
-            labels=record.get("labels", []),
             slang_used=record.get("slang_used", []),
             severity=record.get("severity", ""),
         )
@@ -556,15 +543,6 @@ def compute_feedback(metrics: QualityFilterMetrics, current_temperature: float) 
         rec["prompt_injection"] = (
             "Avoid literal English calques and unidiomatic translations. "
             "Use only natural, colloquial Hebrew phrasing that a native speaker would say."
-        )
-
-    elif dominant == "CLINICAL_LEAK":
-        rec["action"] = "strengthen_format_constraints"
-        rec["recommended_temperature"] = current_temperature
-        rec["prompt_injection"] = (
-            "Strengthen the _format_constraints section in prompt_factory1240 to "
-            "explicitly forbid naming PTSD, trauma disorders, or clinical diagnoses. "
-            "Do NOT raise temperature."
         )
 
     elif dominant == "GRAMMAR_ERROR":

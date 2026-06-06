@@ -52,7 +52,17 @@ JUDGE_FEEDBACK_PATH: Path  = ARTIFACTS_DIR / "judge_feedback.json"
 # Stage 3 — EDA
 # ---------------------------------------------------------------------------
 
-EDA_TABLES_PATH: Path = ARTIFACTS_DIR / "eda_tables.json"
+EDA_TABLES_PATH: Path    = ARTIFACTS_DIR / "eda_tables.json"
+BASELINE_EVAL_PATH: Path = ARTIFACTS_DIR / "baseline_eval.json"  # TF-IDF+LR metrics produced during EDA
+
+# ---------------------------------------------------------------------------
+# Stage 3.5 — Validation
+# ---------------------------------------------------------------------------
+
+GOLDEN_DATASET_PATH:    Path = DATA_DIR      / "golden_dataset.json"   # user-provided authentic sentences
+REALISM_TEST_PATH:      Path = ARTIFACTS_DIR / "realism_test_results.json"
+ANNOTATION_EXPORT_PATH: Path = DATA_DIR      / "annotation_export.csv"
+KAPPA_RESULTS_PATH:     Path = ARTIFACTS_DIR / "kappa_results.json"
 
 # ---------------------------------------------------------------------------
 # Stage 4 — Iterative Stratification Split
@@ -78,7 +88,6 @@ STRAT_TEST_SIZE: float = 0.25
 
 # Internal validation carve-out from the training fold (for threshold tuning)
 VAL_SIZE: float = 0.15
-TEST_SIZE: float = 0.15  # kept for backward-compat reference only
 
 # Batch size placeholder for future neural / LLM inference stages
 BATCH_SIZE: int = 32
@@ -102,7 +111,8 @@ LR_CONFIG: dict[str, Any] = {
     "random_state": 42,           # RANDOM_SEED value
 }
 
-EVAL_RESULTS_PATH: Path = ARTIFACTS_DIR / "eval_results.json"
+EVAL_RESULTS_PATH: Path   = ARTIFACTS_DIR / "eval_results.json"
+ERROR_EXPORT_PATH: Path   = ARTIFACTS_DIR / "misclassified_errors.xlsx"  # FP/FN export from fine-tuned model
 
 # Zero-shot LLM baseline settings — mDeBERTa-v3 is multilingual (Hebrew-capable)
 ZS_MODEL: str = "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli"
@@ -110,6 +120,7 @@ ZS_THRESHOLD: float = 0.5
 ZS_BATCH_SIZE: int = 32
 
 # Fine-tuned transformer settings — multilingual SBERT fine-tuned on the synthetic data
+# Hebrew-specific alternatives: "onlplab/alephbert-base" or "dicta-il/dictabert"
 FINETUNE_MODEL: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 FINETUNE_EPOCHS: int = 5
 FINETUNE_LR: float = 2e-5

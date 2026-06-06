@@ -1,0 +1,44 @@
+# Generated data — reproduced by running the pipeline
+data/dataset.json
+data/dataset.checkpoint.json
+data/dataset.clean.json
+data/train_dataset.json
+data/test_dataset.json
+
+# Large artifact cache (can grow to hundreds of MB)
+artifacts/judge_cache.json
+
+# Logs
+logs/
+*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Environment & secrets
+.env
+*.key
+*.pem
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary review files
+data/_sentences_review.txt
+data/golden_sample.txt
+
+# Playwright browser cache
+.playwright-mcp/

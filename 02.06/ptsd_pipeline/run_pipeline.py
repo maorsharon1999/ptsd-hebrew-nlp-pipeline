@@ -5,21 +5,22 @@ Unified entry point for the full Project Sasha NLP pipeline.
 
 Sequential stages
 -----------------
-  1. Data Generation   (src/data_generation.py)  → data/dataset.json
-  2. Quality Judge     (src/quality_judge.py)     → data/dataset.clean.json + quality_metrics.json
-  3. EDA               (src/eda.py)               → visuals/*.png + eda_tables.json
-  4. Stratified Split  (src/splitting.py)         → data/train_dataset.json + test_dataset.json + split_manifest.json
-  5. ML Baseline       (src/modeling.py)          → TF-IDF + LR + Zero-shot evaluation
-  6. Report            (src/report.py)            → slide3_summary.md + README_eda.md
+  1.   Data Generation   (src/data_generation.py)  → data/dataset.json
+  2.   Quality Judge     (src/quality_judge.py)     → data/dataset.clean.json + quality_metrics.json
+  3.   EDA               (src/eda.py)               → visuals/*.png + eda_tables.json
+  3.5  Validation        (src/validation.py)        → realism_test_results.json + annotation_export.csv
+  4.   Stratified Split  (src/splitting.py)         → data/train_dataset.json + test_dataset.json
+  5.   Neural Modeling   (src/modeling.py)          → Fine-tuned SBERT + eval_results.json
+  6.   Report            (src/report.py)            → slide3_summary.md + README_eda.md
 
 Usage
 -----
-    python run_pipeline.py                    # run all stages end-to-end
-    python run_pipeline.py --skip-generation  # skip stage 1 (data already exists)
-    python run_pipeline.py --skip-judge       # skip stage 2 (clean data already exists)
-    python run_pipeline.py --no-zero-shot     # skip zero-shot LLM baseline in stage 5
-    python run_pipeline.py --stages 3 4 5     # run only EDA + split + modeling
-    python run_pipeline.py --mock             # use MockLLMClient (no Ollama / API required)
+    python run_pipeline.py                     # run all stages end-to-end
+    python run_pipeline.py --skip-generation   # skip stage 1 (data already exists)
+    python run_pipeline.py --skip-judge        # skip stage 2 (clean data already exists)
+    python run_pipeline.py --skip-validation   # skip stage 3.5 (no golden dataset)
+    python run_pipeline.py --stages 3 4 5      # run only EDA + split + modeling
+    python run_pipeline.py --mock              # use MockLLMClient (no Ollama / API required)
 
 All paths are centralised in src/config.py.
 Logging is configured once here (console INFO + pipeline_run.log DEBUG).
@@ -181,12 +182,82 @@ def run_stage_4() -> None:
     logger.info("Stage 4 complete.")
 
 
-def run_stage_5(device=None) -> None:
-    """Stage 5 — TF-IDF + LR baseline + Zero-shot evaluation."""
-    _banner("STAGE 5 — ML Baseline Training & Evaluation")
-    from src.modeling import run_baseline
+def run_stage_3_5(mock: bool = False, ollama_model: str | None = None) -> None:
+    """Stage 3.5 — Synthetic data validation (realism test + annotation export)."""
+    _banner("STAGE 3.5 — Validation Pipeline")
+    from src.validation import run_realism_test, export_for_annotation
+    from src.config import GOLDEN_DATASET_PATH, CLEAN_DATASET_PATH
 
-    run_baseline(device=device)
+    if not CLEAN_DATASET_PATH.exists():
+        logger.warning(
+            "Stage 3.5: clean dataset not found at %s — skipping. Run Stages 1+2 first.",
+            CLEAN_DATASET_PATH,
+        )
+        return
+
+    # Annotation export requires only the dataset (no LLM)
+    try:
+        export_for_annotation()
+    except Exception:
+        logger.exception("Annotation export failed (non-fatal).")
+
+    # Realism test requires the golden dataset AND an LLM
+    if not GOLDEN_DATASET_PATH.exists():
+        logger.warning(
+            "Golden dataset not found at %s — skipping realism test. "
+            "Provide data/golden_dataset.json to enable this check.",
+            GOLDEN_DATASET_PATH,
+        )
+        logger.info("Stage 3.5 complete (annotation export only — no golden dataset).")
+        return
+
+    import os
+    from src.data_generation import LLMProvider, LLMClient, create_llm_client, MockLLMClient
+
+    _ollama = ollama_model or (
+        _ollama_default()
+        if not os.environ.get("OPENAI_API_KEY", "").strip()
+        else None
+    )
+
+    if mock:
+        llm: LLMClient = MockLLMClient()
+    elif os.environ.get("OPENAI_API_KEY", "").strip():
+        llm = create_llm_client(
+            provider=LLMProvider.OPENAI,
+            model_name="gpt-4o-mini",
+            allow_paid_apis=True,
+        )
+    elif _ollama:
+        llm = create_llm_client(provider=LLMProvider.OLLAMA, model_name=_ollama)
+    else:
+        logger.warning(
+            "No LLM available for realism test — falling back to MockLLMClient. "
+            "Results will not be meaningful."
+        )
+        llm = MockLLMClient()
+
+    try:
+        result = run_realism_test(llm)
+        if result.get("flagged"):
+            logger.warning(
+                "REALISM TEST FLAGGED — detection rate %.0f%% >= threshold %.0f%%. "
+                "Review data quality before proceeding to modeling.",
+                result["detection_rate"] * 100,
+                result["flag_threshold"] * 100,
+            )
+    except Exception:
+        logger.exception("Realism test failed (non-fatal). Continuing pipeline.")
+
+    logger.info("Stage 3.5 complete.")
+
+
+def run_stage_5(device=None) -> None:
+    """Stage 5 — Neural model fine-tuning (Multilingual SBERT)."""
+    _banner("STAGE 5 — Neural Model Fine-Tuning & Evaluation")
+    from src.modeling import run_modeling_pipeline
+
+    run_modeling_pipeline(device=device)
     logger.info("Stage 5 complete.")
 
 
@@ -217,8 +288,12 @@ def main() -> None:
         help="Skip Stage 2 (assume data/dataset.clean.json already exists)",
     )
     parser.add_argument(
+        "--skip-validation", action="store_true",
+        help="Skip Stage 3.5 (realism test + annotation export). Use when golden dataset is absent.",
+    )
+    parser.add_argument(
         "--mock", action="store_true",
-        help="Use MockLLMClient for stages 1 and 2 (no Ollama / API required)",
+        help="Use MockLLMClient for stages 1, 2, and 3.5 (no Ollama / API required)",
     )
     parser.add_argument(
         "--ollama", metavar="MODEL", default=None,
@@ -257,6 +332,16 @@ def main() -> None:
         except Exception:
             logger.exception("Pipeline aborted at Stage %d.", stage_num)
             sys.exit(1)
+
+        # After Stage 3 (EDA), run Stage 3.5 (Validation) automatically
+        if stage_num == 3 and not getattr(args, "skip_validation", False):
+            try:
+                run_stage_3_5(mock=args.mock, ollama_model=args.ollama)
+            except Exception:
+                logger.exception(
+                    "Stage 3.5 failed (non-fatal). Continuing pipeline. "
+                    "Use --skip-validation to suppress."
+                )
 
     _banner("PIPELINE COMPLETE")
     logger.info("All stages finished. Log: %s", LOG_PATH)

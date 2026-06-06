@@ -14,7 +14,6 @@ import logging
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 from sklearn.preprocessing import MultiLabelBinarizer
 
 # Iterative stratification — guaranteed per-label presence in both folds

@@ -21,7 +21,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 from src.config import (  # noqa: E402
-    PROJECT_ROOT,
     VISUALS_DIR,
     QUALITY_METRICS_PATH,
     SPLIT_MANIFEST_PATH,
@@ -30,8 +29,6 @@ from src.config import (  # noqa: E402
     README_EDA_PATH,
     CLEAN_DATASET_PATH,
 )
-
-BASE_DIR = PROJECT_ROOT  # preserve original name
 
 # Expected PNG outputs — keep in sync with eda.py
 _VISUAL_CAPTIONS: dict[str, str] = {

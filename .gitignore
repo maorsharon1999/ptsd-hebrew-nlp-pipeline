@@ -1,0 +1,26 @@
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# Logs
+*.log
+**/logs/
+
+# Environment & secrets
+.env
+*.key
+*.pem
+
+# Scraping / tooling scratch
+.playwright-mcp/
+comments_raw.json
+**/data/_sentences_review.txt
+**/data/golden_sample.txt
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

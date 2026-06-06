@@ -70,7 +70,20 @@ SEED = 1240
 # Paths & constants — sourced from config for pipeline consistency
 # ---------------------------------------------------------------------------
 
-from src.config import PROJECT_ROOT, VISUALS_DIR, CLEAN_DATASET_PATH, EDA_TABLES_PATH  # noqa: E402
+from src.config import (  # noqa: E402
+    PROJECT_ROOT,
+    VISUALS_DIR,
+    CLEAN_DATASET_PATH,
+    EDA_TABLES_PATH,
+    TRAIN_DATASET_PATH,
+    TEST_DATASET_PATH,
+    TFIDF_CONFIG,
+    LR_CONFIG,
+    BASELINE_EVAL_PATH,
+    EVAL_RESULTS_PATH,
+    RANDOM_SEED,
+    VAL_SIZE,
+)
 
 BASE_DIR = PROJECT_ROOT  # preserve original name used throughout this module
 
@@ -214,8 +227,8 @@ def plot_label_cardinality(df: pd.DataFrame) -> None:
     ax.set_ylabel("Record count")
     ax.set_title("Label-Set Cardinality Distribution")
     ax.yaxis.set_major_locator(ticker.MaxNLocator(integer=True))
-    for xi, yi in zip(x, y):
-        ax.text(x.index(xi), yi + 0.3, str(yi), ha="center", fontsize=9)
+    for idx, yi in enumerate(y):
+        ax.text(idx, yi + 0.3, str(yi), ha="center", fontsize=9)
     fig.tight_layout()
     save_fig(fig, "03_cardinality.png")
 
@@ -379,6 +392,229 @@ def build_eda_tables(df: pd.DataFrame, Y: np.ndarray, classes: list[str]) -> dic
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# TF-IDF + LR Baseline (moved here from modeling.py per supervisor feedback)
+# ---------------------------------------------------------------------------
+
+
+def run_tfidf_lr_baseline(
+    train_path: Path = TRAIN_DATASET_PATH,
+    test_path: Path = TEST_DATASET_PATH,
+    baseline_eval_path: Path = BASELINE_EVAL_PATH,
+) -> dict:
+    """
+    Train TF-IDF + OneVsRest(LogisticRegression) on split data.
+
+    Evaluates on both train and test sets, saves baseline_eval.json, and
+    generates charts 10 (per-label train/test F1) and 09 (model comparison).
+
+    Silently skips if split data does not yet exist.
+    """
+    if not train_path.exists() or not test_path.exists():
+        logger.warning(
+            "Split data not found (%s / %s) — skipping TF-IDF baseline. "
+            "Run Stage 4 first, then re-run Stage 3 for baseline charts.",
+            train_path.name, test_path.name,
+        )
+        return {}
+
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+    from sklearn.model_selection import train_test_split as _split
+    from sklearn.multiclass import OneVsRestClassifier
+
+    with open(train_path, encoding="utf-8-sig") as f:
+        train_data = json.load(f)
+    with open(test_path, encoding="utf-8-sig") as f:
+        test_data = json.load(f)
+
+    mlb = MultiLabelBinarizer()
+    texts_train = [r["text"] for r in train_data]
+    y_train = mlb.fit_transform([r["labels"] for r in train_data])
+    texts_test = [r["text"] for r in test_data]
+    y_test = mlb.transform([r["labels"] for r in test_data])
+    classes = list(mlb.classes_)
+
+    vectorizer = TfidfVectorizer(**TFIDF_CONFIG)
+    X_train = vectorizer.fit_transform(texts_train)
+    X_test = vectorizer.transform(texts_test)
+
+    clf = OneVsRestClassifier(LogisticRegression(**LR_CONFIG), n_jobs=-1)
+    clf.fit(X_train, y_train)
+
+    # Threshold tuning on a validation carve-out from training data
+    X_tr, X_val, y_tr, y_val = _split(
+        X_train, y_train, test_size=VAL_SIZE, random_state=RANDOM_SEED
+    )
+    thresholds = np.full(len(classes), 0.5)
+    proba_val = clf.predict_proba(X_val)
+    for i in range(len(classes)):
+        best_f1, best_t = -1.0, 0.5
+        for t in [j * 0.1 for j in range(1, 10)]:
+            pred = (proba_val[:, i] >= t).astype(int)
+            score = f1_score(y_val[:, i], pred, zero_division=0)
+            if score > best_f1:
+                best_f1, best_t = score, t
+        thresholds[i] = best_t
+
+    def _eval(X, y):
+        proba = clf.predict_proba(X)
+        pred = (proba >= thresholds).astype(int)
+        return {
+            "accuracy": float(accuracy_score(y, pred)),
+            "f1_micro": float(f1_score(y, pred, average="micro", zero_division=0)),
+            "f1_macro": float(f1_score(y, pred, average="macro", zero_division=0)),
+            "precision_micro": float(precision_score(y, pred, average="micro", zero_division=0)),
+            "recall_micro": float(recall_score(y, pred, average="micro", zero_division=0)),
+            "per_label_f1": {
+                classes[i]: float(f1_score(y[:, i], pred[:, i], zero_division=0))
+                for i in range(len(classes))
+            },
+            "per_label_precision": {
+                classes[i]: float(precision_score(y[:, i], pred[:, i], zero_division=0))
+                for i in range(len(classes))
+            },
+            "per_label_recall": {
+                classes[i]: float(recall_score(y[:, i], pred[:, i], zero_division=0))
+                for i in range(len(classes))
+            },
+        }
+
+    train_metrics = _eval(X_train, y_train)
+    test_metrics = _eval(X_test, y_test)
+
+    result = {
+        "train": train_metrics,
+        "test": test_metrics,
+        "classes": classes,
+        "thresholds": list(map(float, thresholds)),
+    }
+    with open(baseline_eval_path, "w", encoding="utf-8-sig") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    logger.info("TF-IDF baseline results → %s", baseline_eval_path)
+
+    # Generate baseline charts
+    plot_tfidf_splits(train_metrics["per_label_f1"], test_metrics["per_label_f1"], classes)
+    plot_model_comparison(tfidf_f1_micro=test_metrics["f1_micro"])
+
+    return result
+
+
+def plot_tfidf_splits(
+    train_per_label: dict,
+    test_per_label: dict,
+    classes: list,
+) -> None:
+    """Per-label F1: TF-IDF train vs test comparison → visuals/10_tfidf_splits.png."""
+    train_f1 = [train_per_label.get(c, 0.0) for c in classes]
+    test_f1 = [test_per_label.get(c, 0.0) for c in classes]
+
+    x = np.arange(len(classes))
+    width = 0.35
+    palette = sns.color_palette("muted")
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.bar(x - width / 2, train_f1, width, label="Train F1",
+           color=palette[0], alpha=0.85, edgecolor="white")
+    ax.bar(x + width / 2, test_f1, width, label="Test F1",
+           color=palette[1], alpha=0.85, edgecolor="white")
+    ax.set_xticks(x)
+    ax.set_xticklabels([rtl(c) for c in classes], rotation=35, ha="right")
+    ax.set_ylabel("F1 Score")
+    ax.set_ylim(0, 1.09)
+    ax.set_title("TF-IDF + LR — Per-Label F1: Train vs Test")
+    ax.legend()
+    ax.yaxis.set_major_formatter(ticker.FormatStrFormatter("%.2f"))
+    fig.tight_layout()
+    save_fig(fig, "10_tfidf_splits.png")
+
+
+def plot_model_comparison(tfidf_f1_micro: float | None = None) -> None:
+    """Bar chart comparing model F1-Micro scores → visuals/09_model_comparison.png.
+
+    Reads finetuned_test from eval_results.json if available.
+    Can be called with just tfidf_f1_micro before neural models run.
+    """
+    models: dict[str, float] = {}
+
+    if tfidf_f1_micro is not None:
+        models["TF-IDF + LR"] = tfidf_f1_micro
+    elif BASELINE_EVAL_PATH.exists():
+        with open(BASELINE_EVAL_PATH, encoding="utf-8-sig") as f:
+            _be = json.load(f)
+        models["TF-IDF + LR"] = _be.get("test", {}).get("f1_micro", 0.0)
+
+    if EVAL_RESULTS_PATH.exists():
+        with open(EVAL_RESULTS_PATH, encoding="utf-8-sig") as f:
+            eval_res = json.load(f)
+        if eval_res.get("finetuned_test"):
+            models["Fine-tuned SBERT"] = eval_res["finetuned_test"].get("f1_micro", 0.0)
+
+    if not models:
+        logger.warning("No model metrics available for chart 09 — skipping.")
+        return
+
+    fig, ax = plt.subplots(figsize=(max(6, len(models) * 2.5), 4))
+    palette = sns.color_palette("muted", len(models))
+    bars = ax.bar(list(models.keys()), list(models.values()),
+                  color=palette, edgecolor="white", width=0.55)
+    ax.set_ylabel("F1 Micro (test set)")
+    ax.set_ylim(0, 1.09)
+    ax.set_title("Model Comparison — F1 Micro on Test Set")
+    ax.bar_label(bars, fmt="%.3f", padding=4, fontsize=9)
+    ax.set_xticklabels(ax.get_xticklabels(), rotation=15, ha="right")
+    ax.yaxis.set_major_formatter(ticker.FormatStrFormatter("%.2f"))
+    fig.tight_layout()
+    save_fig(fig, "09_model_comparison.png")
+
+
+def plot_perlabel_finetuned() -> None:
+    """Per-label P/R/F1 for fine-tuned model → visuals/11_perlabel_finetuned.png.
+
+    Reads from eval_results.json (written by modeling.py after Stage 5).
+    Silently skips if the file or finetuned_test key is absent.
+    """
+    if not EVAL_RESULTS_PATH.exists():
+        logger.warning("eval_results.json not found — skipping chart 11 (run Stage 5 first).")
+        return
+
+    with open(EVAL_RESULTS_PATH, encoding="utf-8-sig") as f:
+        eval_res = json.load(f)
+
+    ft = eval_res.get("finetuned_test", {})
+    per_label_f1 = ft.get("per_label_f1", {})
+    per_label_p = ft.get("per_label_precision", {})
+    per_label_r = ft.get("per_label_recall", {})
+
+    if not per_label_f1:
+        logger.warning("No per-label metrics in eval_results.json — skipping chart 11.")
+        return
+
+    classes = sorted(per_label_f1.keys())
+    f1_vals = [per_label_f1.get(c, 0.0) for c in classes]
+    p_vals = [per_label_p.get(c, 0.0) for c in classes]
+    r_vals = [per_label_r.get(c, 0.0) for c in classes]
+
+    x = np.arange(len(classes))
+    width = 0.25
+    palette = sns.color_palette("muted")
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.bar(x - width, p_vals, width, label="Precision", color=palette[2], alpha=0.85, edgecolor="white")
+    ax.bar(x,         r_vals, width, label="Recall",    color=palette[3], alpha=0.85, edgecolor="white")
+    ax.bar(x + width, f1_vals, width, label="F1",       color=palette[0], alpha=0.85, edgecolor="white")
+    ax.set_xticks(x)
+    ax.set_xticklabels([rtl(c) for c in classes], rotation=35, ha="right")
+    ax.set_ylabel("Score")
+    ax.set_ylim(0, 1.09)
+    ax.set_title("Fine-Tuned SBERT — Per-Label Precision / Recall / F1")
+    ax.legend()
+    ax.yaxis.set_major_formatter(ticker.FormatStrFormatter("%.2f"))
+    fig.tight_layout()
+    save_fig(fig, "11_perlabel_finetuned.png")
+
+
 def run_eda_pipeline(
     input_path: str | Path = CLEAN_DATASET_PATH,
     tables_path: str | Path = EDA_TABLES_PATH,
@@ -387,6 +623,7 @@ def run_eda_pipeline(
     Full EDA pass: load data, produce all charts, persist numeric tables.
 
     Falls back to raw dataset if clean file is absent.
+    After the core charts, attempts to run TF-IDF baseline if split data exists.
     """
     input_path = Path(input_path)
     if not input_path.exists():
@@ -414,6 +651,13 @@ def run_eda_pipeline(
     with open(tables_path, "w", encoding="utf-8-sig") as f:
         json.dump(tables, f, ensure_ascii=False, indent=2)
     logger.info("Tables -> %s", tables_path)
+
+    # TF-IDF baseline (runs only if split data from Stage 4 exists)
+    run_tfidf_lr_baseline()
+
+    # Per-label fine-tuned chart (runs only if Stage 5 eval_results.json exists)
+    plot_perlabel_finetuned()
+
     logger.info("All charts saved to %s/", VISUALS_DIR)
 
     return tables
